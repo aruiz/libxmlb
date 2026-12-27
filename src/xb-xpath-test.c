@@ -899,6 +899,58 @@ xb_xpath_glob_func(void)
 	g_assert_cmpstr(xml2, ==, "<id>gimp.desktop</id>");
 }
 
+static void
+xb_xpath_by_text_func(void)
+{
+	const gchar *xml = "<r><c><p n=\"1\">foo</p><p n=\"2\">bar</p><p n=\"3\">foo</p></c>"
+			   "<o><p n=\"4\">foo</p><p n=\"5\">baz</p></o></r>"
+			   "<r><c k=\"\"><p n=\"6\"/><p n=\"7\">foo</p></c></r>";
+	struct {
+		const gchar *xpath;
+		const gchar *text;
+		const gchar *expected; /* the n attribute of each result */
+	} data[] = {{"r/c/p", "foo", "137"},
+		    {"r/c/p", "bar", "2"},
+		    {"/r/c/p", "foo", "137"},
+		    {"r/c[@k]/p", "foo", "7"},
+		    {"r/o/p|r/c/p", "foo", "4137"},
+		    {"r/c/p", "baz", ""}, /* only at another path */
+		    {"r/c/p", "fo", ""},
+		    {"r/c/p", "", ""},
+		    {"r/c/nope", "foo", ""}};
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) invalid = NULL;
+	g_autoptr(XbSilo) silo = xb_silo_new_from_xml(xml, &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(silo);
+
+	/* the second time uses the saved nodes */
+	for (guint i = 0; i < G_N_ELEMENTS(data) * 2; i++) {
+		guint j = i % G_N_ELEMENTS(data);
+		g_autoptr(GPtrArray) results = NULL;
+		g_autoptr(GString) str = g_string_new(NULL);
+
+		results = xb_silo_query_by_text(silo, data[j].xpath, data[j].text, &error);
+		if (data[j].expected[0] == '\0') {
+			g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+			g_assert_null(results);
+			g_clear_error(&error);
+			continue;
+		}
+		g_assert_no_error(error);
+		g_assert_nonnull(results);
+		for (guint k = 0; k < results->len; k++)
+			g_string_append(str, xb_node_get_attr(results->pdata[k], "n"));
+		g_assert_cmpstr(str->str, ==, data[j].expected);
+	}
+
+	/* an error is not the same as no results */
+	invalid = xb_silo_query_by_text(silo, "r/c/p[@n=?]", "foo", &error);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+	g_assert_null(invalid);
+}
+
 void
 xb_xpath_test_add_funcs(void)
 {
@@ -915,4 +967,5 @@ xb_xpath_test_add_funcs(void)
 	g_test_add_func("/libxmlb/xpath-glob", xb_xpath_glob_func);
 	g_test_add_func("/libxmlb/xpath-node", xb_xpath_node_func);
 	g_test_add_func("/libxmlb/xpath-parent-subnode", xb_xpath_parent_subnode_func);
+	g_test_add_func("/libxmlb/xpath/by-text", xb_xpath_by_text_func);
 }
