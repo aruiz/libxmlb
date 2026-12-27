@@ -148,6 +148,8 @@ typedef struct {
 	guint limit;
 	XbSiloQueryHelperFlags flags;
 	XbSiloQueryData *query_data;
+	XbSiloNode *target; /* only visit this node and its parents... */
+	guint target_len;   /* ...for this many sections */
 } XbSiloQueryHelper;
 
 static void
@@ -249,6 +251,16 @@ xb_silo_query_section_root(XbSilo *self,
 		}
 	}
 
+	/* we already know which node to visit */
+	if (i < helper->target_len) {
+		sn = helper->target;
+		for (guint j = i + 1; j < helper->target_len; j++) {
+			sn = xb_silo_get_parent_node(self, sn, error);
+			if (sn == NULL)
+				return FALSE;
+		}
+	}
+
 	/* set up level pointer */
 	query_data->position = 0;
 
@@ -285,7 +297,7 @@ xb_silo_query_section_root(XbSilo *self,
 					break;
 			}
 		}
-		if (sn->next == 0x0)
+		if (sn->next == 0x0 || i < helper->target_len)
 			break;
 		sn_new = xb_silo_get_node(self, sn->next, error);
 		if (sn_new == NULL)
@@ -301,6 +313,99 @@ xb_silo_query_section_root(XbSilo *self,
 		}
 		sn = sn_new;
 	} while (TRUE);
+	return TRUE;
+}
+
+static gboolean
+xb_silo_query_opcode_is_func(XbOpcode *op, const gchar *name)
+{
+	return _xb_opcode_get_kind(op) == XB_OPCODE_KIND_FUNCTION &&
+	       g_strcmp0(_xb_opcode_get_str(op), name) == 0;
+}
+
+/* the index is owned by the cached query for the path, and is never replaced */
+#define XB_SILO_QUERY_TEXT_INDEX "XbSiloQuery::text-index"
+
+/* get the index for the first section with a `text()='foo'` predicate, if any */
+static GPtrArray *
+xb_silo_query_find_text_index(XbSilo *self, XbSiloQueryHelper *helper, const gchar **text)
+{
+	guint bindings_offset = 0;
+	g_autoptr(GString) xpath = g_string_new(NULL);
+
+	for (guint i = 0; i < helper->sections->len; i++) {
+		XbQuerySection *section = g_ptr_array_index(helper->sections, i);
+		guint predicates_len = section->predicates != NULL ? section->predicates->len : 0;
+
+		if (section->kind != XB_SILO_QUERY_KIND_UNKNOWN)
+			return NULL;
+		g_string_append_printf(xpath, "%s%s", i > 0 ? "/" : "", section->element);
+
+		for (guint j = 0; j < predicates_len; j++) {
+			XbStack *opcodes = g_ptr_array_index(section->predicates, j);
+			guint sz = xb_stack_get_size(opcodes);
+			gboolean is_text_eq =
+			    sz == 3 &&
+			    xb_silo_query_opcode_is_func(xb_stack_peek(opcodes, 0), "text") &&
+			    xb_silo_query_opcode_is_func(xb_stack_peek(opcodes, 2), "eq");
+
+			/* only use the last predicate */
+			*text = NULL;
+			for (guint k = 0; k < sz; k++) {
+				XbOpcode *op = xb_stack_peek(opcodes, k);
+				g_auto(XbOpcode) op_bound = XB_OPCODE_INIT();
+
+				/* these need all the siblings to be visited */
+				if (xb_silo_query_opcode_is_func(op, "position") ||
+				    xb_silo_query_opcode_is_func(op, "first"))
+					return NULL;
+				if (xb_opcode_is_binding(op) && helper->bindings != NULL) {
+					xb_value_bindings_lookup_opcode(helper->bindings,
+									bindings_offset++,
+									&op_bound);
+					op = &op_bound;
+				}
+				if (is_text_eq && k == 1 && xb_opcode_cmp_str(op))
+					*text = _xb_opcode_get_str(op);
+			}
+		}
+
+		/* an empty string also matches nodes with no text set */
+		if (*text != NULL && *text[0] != '\0') {
+			GPtrArray *nodes;
+			g_autoptr(XbQuery) query =
+			    xb_silo_lookup_query_full(self, xpath->str, NULL);
+			if (query == NULL)
+				return NULL;
+			nodes = g_object_get_data(G_OBJECT(query), XB_SILO_QUERY_TEXT_INDEX);
+			if (nodes != NULL)
+				helper->target_len = i + 1;
+			return nodes;
+		}
+	}
+	return NULL;
+}
+
+/* run the query for each of the @nodes with @text, rather than for the whole silo */
+static gboolean
+xb_silo_query_text_index(XbSilo *self,
+			 XbSiloQueryHelper *helper,
+			 GPtrArray *nodes,
+			 const gchar *text,
+			 GError **error)
+{
+	guint32 text_idx = xb_silo_strtab_index_lookup(self, text);
+
+	for (guint i = 0; i < nodes->len; i++) {
+		helper->target = g_ptr_array_index(nodes, i);
+		if (xb_silo_node_get_text_idx(helper->target) != text_idx)
+			continue;
+		if (!xb_silo_query_section_root(self, NULL, 0, 0, helper, error))
+			return FALSE;
+		if (helper->nodes != NULL && helper->nodes->len == helper->limit)
+			break;
+	}
+	helper->target_len = 0;
 	return TRUE;
 }
 
@@ -328,6 +433,12 @@ xb_silo_query_part(XbSilo *self,
 
 	/* find each section */
 	helper->sections = xb_query_get_sections(query);
+	if (sroot == NULL) {
+		const gchar *text = NULL;
+		GPtrArray *nodes = xb_silo_query_find_text_index(self, helper, &text);
+		if (nodes != NULL)
+			return xb_silo_query_text_index(self, helper, nodes, text, error);
+	}
 	return xb_silo_query_section_root(self, sroot, 0, 0, helper, error);
 }
 
@@ -782,6 +893,10 @@ xb_silo_query_first(XbSilo *self, const gchar *xpath, GError **error)
  *
  * Adds the `attr()` or `text()` results of a query to the index.
  *
+ * Since 0.3.31, if @attr is %NULL and @xpath is a plain path such as
+ * `components/component/id` then queries for the text at that path, for example
+ * `components/component/id[text()='foo']/..`, no longer search the whole silo.
+ *
  * Returns: %TRUE for success
  *
  * Since: 0.1.4
@@ -803,10 +918,11 @@ xb_silo_query_build_index(XbSilo *self, const gchar *xpath, const gchar *attr, G
 		if (g_error_matches(error_local, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT) ||
 		    g_error_matches(error_local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
 			g_debug("ignoring index: %s", error_local->message);
-			return TRUE;
+			array = g_ptr_array_new();
+		} else {
+			g_propagate_error(error, g_steal_pointer(&error_local));
+			return FALSE;
 		}
-		g_propagate_error(error, g_steal_pointer(&error_local));
-		return FALSE;
 	}
 
 	/* add each attribute name AND value */
@@ -827,6 +943,19 @@ xb_silo_query_build_index(XbSilo *self, const gchar *xpath, const gchar *attr, G
 							 error))
 				return FALSE;
 		}
+	}
+
+	/* save all the nodes, but this is only ever looked up using a plain path */
+	if (attr == NULL) {
+		g_autoptr(XbQuery) query =
+		    xb_silo_lookup_query_full(self, xpath[0] == '/' ? xpath + 1 : xpath, NULL);
+		if (query != NULL && g_object_replace_data(G_OBJECT(query),
+							   XB_SILO_QUERY_TEXT_INDEX,
+							   NULL,
+							   array,
+							   (GDestroyNotify)g_ptr_array_unref,
+							   NULL))
+			g_steal_pointer(&array);
 	}
 
 	/* success */
