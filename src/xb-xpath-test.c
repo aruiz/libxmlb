@@ -899,6 +899,74 @@ xb_xpath_glob_func(void)
 	g_assert_cmpstr(xml2, ==, "<id>gimp.desktop</id>");
 }
 
+static gchar *
+xb_xpath_text_index_query(XbSilo *silo, const gchar *xpath, guint limit)
+{
+	GString *str = g_string_new(NULL);
+	g_autoptr(GPtrArray) results = xb_silo_query(silo, xpath, limit, NULL);
+
+	for (guint i = 0; results != NULL && i < results->len; i++) {
+		g_autofree gchar *xml = xb_node_export(results->pdata[i], 0, NULL);
+		g_string_append(str, xml);
+	}
+	return g_string_free(str, FALSE);
+}
+
+static void
+xb_xpath_text_index_func(void)
+{
+	const gchar *xml =
+	    "<r><c n=\"1\"><p n=\"2\">foo</p><p n=\"3\">foo</p></c>"
+	    "<c n=\"4\" t=\"x\"><p n=\"5\" k=\"\">bar</p><p n=\"6\" k=\"\">foo</p></c>"
+	    "<o><p n=\"7\">foo</p></o></r>"
+	    "<r o=\"b\"><c n=\"8\"><p n=\"9\"/><p n=\"10\" k=\"\">foo</p></c></r>";
+	const gchar *indexes[] = {"r/c[@t='x']/p", "/r/c/p", "r/c/nope"};
+	const gchar *xpaths[] = {"r/c/p[text()='foo']",
+				 "r/c/p[text()='foo']/..",
+				 "r/c/p[text()='foo']/../p[text()='bar']",
+				 "r/c[@t='x']/p[@k][text()='foo']",
+				 "r/c/p[text()='foo'][@k]",
+				 "r/c/p[text()!='foo']",
+				 "r/c/p[text()='']",
+				 "r/c/p[text()='missing']",
+				 "r/c/nope[text()='foo']",
+				 "r/c[2]/p[text()='foo']",
+				 "r/c[first()]/p[text()='foo']",
+				 "r/c[last()]/p[text()='foo']",
+				 "r/*/p[text()='foo']",
+				 "r/c/p[text()='bar']|r/o/p"};
+	g_autoptr(GError) error = NULL;
+	g_autoptr(XbNode) n = NULL;
+	g_autoptr(XbQuery) query = NULL;
+	g_autoptr(XbSilo) silo = xb_silo_new_from_xml(xml, NULL);
+	g_autoptr(XbSilo) silo_indexed = xb_silo_new_from_xml(xml, NULL);
+	g_auto(XbQueryContext) context = XB_QUERY_CONTEXT_INIT();
+
+	for (guint i = 0; i < G_N_ELEMENTS(indexes); i++) {
+		xb_silo_query_build_index(silo_indexed, indexes[i], NULL, &error);
+		g_assert_no_error(error);
+	}
+
+	/* the index must not change the results, or the order of them */
+	for (guint i = 0; i < G_N_ELEMENTS(xpaths); i++) {
+		for (guint limit = 0; limit < 3; limit++) {
+			g_autofree gchar *r1 = xb_xpath_text_index_query(silo, xpaths[i], limit);
+			g_autofree gchar *r2 =
+			    xb_xpath_text_index_query(silo_indexed, xpaths[i], limit);
+			g_assert_cmpstr(r1, ==, r2);
+		}
+	}
+
+	/* the text is not the first bound value */
+	query = xb_query_new(silo_indexed, "r[@o=?]/c/p[text()=?]", &error);
+	g_assert_no_error(error);
+	xb_value_bindings_bind_str(xb_query_context_get_bindings(&context), 0, "b", NULL);
+	xb_value_bindings_bind_str(xb_query_context_get_bindings(&context), 1, "foo", NULL);
+	n = xb_silo_query_first_with_context(silo_indexed, query, &context, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(xb_node_get_attr(n, "n"), ==, "10");
+}
+
 void
 xb_xpath_test_add_funcs(void)
 {
@@ -915,4 +983,5 @@ xb_xpath_test_add_funcs(void)
 	g_test_add_func("/libxmlb/xpath-glob", xb_xpath_glob_func);
 	g_test_add_func("/libxmlb/xpath-node", xb_xpath_node_func);
 	g_test_add_func("/libxmlb/xpath-parent-subnode", xb_xpath_parent_subnode_func);
+	g_test_add_func("/libxmlb/xpath/text-index", xb_xpath_text_index_func);
 }
