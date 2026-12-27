@@ -35,6 +35,10 @@ xb_silo_query_first_with_context(XbSilo *self,
 				 XbQueryContext *context,
 				 GError **error) G_GNUC_NON_NULL(1);
 
+GPtrArray *
+xb_silo_query_by_text(XbSilo *self, const gchar *xpath, const gchar *text, GError **error)
+    G_GNUC_NON_NULL(1, 2, 3);
+
 gboolean
 xb_silo_query_build_index(XbSilo *self, const gchar *xpath, const gchar *attr, GError **error)
     G_GNUC_NON_NULL(1, 2);

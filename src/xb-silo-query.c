@@ -773,6 +773,119 @@ xb_silo_query_first(XbSilo *self, const gchar *xpath, GError **error)
 	return g_object_ref(g_ptr_array_index(results, 0));
 }
 
+/* owned by the cached query for the path, and never replaced */
+#define XB_SILO_QUERY_NODES "XbSiloQuery::nodes"
+
+/* gets all the nodes at @xpath, only searching the silo the first time */
+static GPtrArray *
+xb_silo_query_get_nodes(XbSilo *self, const gchar *xpath, GError **error)
+{
+	GPtrArray *nodes;
+	g_autoptr(GError) error_local = NULL;
+	g_autoptr(GPtrArray) array = NULL;
+	g_autoptr(XbQuery) query = NULL;
+
+	query = xb_silo_lookup_query_full(self, xpath, error);
+	if (query == NULL)
+		return NULL;
+	nodes = g_object_get_data(G_OBJECT(query), XB_SILO_QUERY_NODES);
+	if (nodes != NULL)
+		return nodes;
+
+	/* save an empty array too, so that nothing is searched for again */
+	array =
+	    silo_query_with_root(self, NULL, xpath, 0, XB_SILO_QUERY_HELPER_USE_SN, &error_local);
+	if (array == NULL) {
+		if (!g_error_matches(error_local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
+			g_propagate_error(error, g_steal_pointer(&error_local));
+			return NULL;
+		}
+		array = g_ptr_array_new();
+	}
+	for (guint i = 0; i < array->len; i++) {
+		guint32 text_idx = xb_silo_node_get_text_idx(g_ptr_array_index(array, i));
+		if (text_idx != XB_SILO_UNSET &&
+		    !xb_silo_strtab_index_insert(self, text_idx, error))
+			return NULL;
+	}
+
+	/* this does nothing if another thread was faster */
+	if (g_object_replace_data(G_OBJECT(query),
+				  XB_SILO_QUERY_NODES,
+				  NULL,
+				  array,
+				  (GDestroyNotify)g_ptr_array_unref,
+				  NULL))
+		g_steal_pointer(&array);
+	return g_object_get_data(G_OBJECT(query), XB_SILO_QUERY_NODES);
+}
+
+/**
+ * xb_silo_query_by_text:
+ * @self: a #XbSilo
+ * @xpath: an XPath, e.g. `components/component/id`
+ * @text: the text to find, e.g. `org.gnome.Maps`
+ * @error: the #GError, or %NULL
+ *
+ * Finds the nodes at @xpath that have exactly this text. Nodes without any text
+ * are never returned.
+ *
+ * This is a lot faster than xb_silo_query() when looking for many different
+ * texts at the same @xpath. The first call searches the silo and saves all the
+ * nodes at @xpath, whatever their text is, and any further calls only have to
+ * look for @text in those.
+ *
+ * The saved nodes are kept until @self is freed or loaded again, and use some
+ * memory for each different @xpath. This means that values that change should
+ * be passed as @text, and not be part of @xpath:
+ *
+ * |[<!-- language="C" -->
+ * // the nodes are saved once, and used for every ID
+ * xb_silo_query_by_text(silo, "components/component/id", id, &error);
+ * ]|
+ *
+ * Returns: (transfer container) (element-type XbNode): results, or %NULL if unfound
+ *
+ * Since: 0.3.31
+ **/
+GPtrArray *
+xb_silo_query_by_text(XbSilo *self, const gchar *xpath, const gchar *text, GError **error)
+{
+	GPtrArray *nodes;
+	guint32 text_idx;
+	g_autoptr(GPtrArray) results = g_ptr_array_new_with_free_func(g_object_unref);
+
+	g_return_val_if_fail(XB_IS_SILO(self), NULL);
+	g_return_val_if_fail(xpath != NULL, NULL);
+	g_return_val_if_fail(text != NULL, NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	/* assume it's just a root query */
+	if (xpath[0] == '/')
+		xpath++;
+	nodes = xb_silo_query_get_nodes(self, xpath, error);
+	if (nodes == NULL)
+		return NULL;
+
+	/* each string is only in the string table once, so compare the offsets */
+	text_idx = xb_silo_strtab_index_lookup(self, text);
+	for (guint i = 0; text_idx != XB_SILO_UNSET && i < nodes->len; i++) {
+		XbSiloNode *sn = g_ptr_array_index(nodes, i);
+		if (xb_silo_node_get_text_idx(sn) == text_idx)
+			g_ptr_array_add(results, xb_silo_create_node(self, sn, FALSE));
+	}
+	if (results->len == 0) {
+		g_set_error(error,
+			    G_IO_ERROR,
+			    G_IO_ERROR_NOT_FOUND,
+			    "no results for XPath query '%s' with text '%s'",
+			    xpath,
+			    text);
+		return NULL;
+	}
+	return g_steal_pointer(&results);
+}
+
 /**
  * xb_silo_query_build_index:
  * @self: a #XbSilo
